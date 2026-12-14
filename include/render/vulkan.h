@@ -356,6 +356,7 @@ struct wlr_vk_renderer {
 
 	struct wlr_vk_command_buffer *external_cb;
 	struct wl_array external_buffers; // struct wlr_vk_render_buffer *
+	struct wl_array external_textures; // struct wlr_vk_texture *, DMA-BUF textures acquired from their foreign queue
 
 	struct {
 		bool initialized;

@@ -1290,6 +1290,7 @@ static void vulkan_destroy(struct wlr_renderer *wlr_renderer) {
 		wlr_buffer_unlock((*external_buffer)->wlr_buffer);
 	}
 	wl_array_release(&renderer->external_buffers);
+	wl_array_release(&renderer->external_textures);
 
 	struct wlr_vk_render_buffer *render_buffer, *render_buffer_tmp;
 	wl_list_for_each_safe(render_buffer, render_buffer_tmp,
@@ -2794,6 +2795,7 @@ struct wlr_renderer *vulkan_renderer_create_for_device(struct wlr_vk_device *dev
 	wl_list_init(&renderer->render_format_setups);
 	wl_list_init(&renderer->render_buffers);
 	wl_array_init(&renderer->external_buffers);
+	wl_array_init(&renderer->external_textures);
 	wl_list_init(&renderer->color_transforms);
 	wl_list_init(&renderer->pipeline_layouts);
 
@@ -2933,15 +2935,60 @@ bool wlr_vk_texture_begin_external(struct wlr_texture *wlr_texture,
 	struct wlr_vk_texture *texture = vulkan_get_texture(wlr_texture);
 	struct wlr_vk_renderer *renderer = texture->renderer;
 
-	// Submit staging command buffer.
-
-	struct wlr_vk_command_buffer *stage_cb;
-	if (renderer->stage.cb != NULL && !submit_stage(renderer, NULL, 0, &stage_cb)) {
+	struct wlr_vk_command_buffer *cb = get_external_cb(renderer);
+	if (cb == NULL) {
 		return false;
 	}
 
-	struct wlr_vk_command_buffer *cb = get_external_cb(renderer);
-	if (cb == NULL) {
+	struct wlr_vk_command_buffer *stage_cb;
+
+	if (texture->dmabuf_imported) {
+		VkCommandBuffer stage_vk = vulkan_record_stage_cb(renderer);
+		if (stage_vk == VK_NULL_HANDLE) {
+			return false;
+		}
+
+		int sync_file_fds[WLR_DMABUF_MAX_PLANES];
+		for (size_t i = 0; i < WLR_DMABUF_MAX_PLANES; i++) {
+			sync_file_fds[i] = -1;
+		}
+		if (!vulkan_sync_foreign_texture_acquire(texture, sync_file_fds)) {
+			wlr_log(WLR_ERROR, "Failed to wait for foreign texture DMA-BUF fence");
+		}
+
+		VkImageMemoryBarrier barrier = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+			.dstQueueFamilyIndex = renderer->dev->queue_family,
+			.image = texture->image,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			.srcAccessMask = 0,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.subresourceRange.layerCount = 1,
+			.subresourceRange.levelCount = 1,
+		};
+		vkCmdPipelineBarrier(stage_vk, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+
+		if (!submit_stage(renderer, sync_file_fds, WLR_DMABUF_MAX_PLANES, &stage_cb)) {
+			return false;
+		}
+
+		// Released back to the foreign queue in wlr_vk_renderer_end_external().
+
+		struct wlr_vk_texture **entry =
+			wl_array_add(&renderer->external_textures, sizeof(*entry));
+		if (entry == NULL) {
+			wlr_log_errno(WLR_ERROR, "Allocation failed");
+			return false;
+		}
+		*entry = texture;
+		texture->transitioned = true;
+	} else if (renderer->stage.cb != NULL && !submit_stage(renderer, NULL, 0, &stage_cb)) {
+		// Submit staging command buffer.
+
 		return false;
 	}
 
@@ -3047,6 +3094,9 @@ bool wlr_vk_renderer_end_external(struct wlr_renderer *wlr_renderer,
 	struct wlr_vk_render_buffer **buffers = renderer->external_buffers.data;
 	size_t buffers_len = renderer->external_buffers.size / sizeof *buffers;
 
+	struct wlr_vk_texture **textures = renderer->external_textures.data;
+	size_t textures_len = renderer->external_textures.size / sizeof *textures;
+
 	struct wlr_vk_command_buffer *cb = signal_timeline == NULL
 	                                       ? renderer->external_cb
 	                                       : get_external_cb(renderer);
@@ -3055,14 +3105,30 @@ bool wlr_vk_renderer_end_external(struct wlr_renderer *wlr_renderer,
 	}
 	renderer->external_cb = NULL;
 
-	// Release buffers back to foreign queue family.
+	// Release buffers and DMA-BUF textures back to foreign queue family.
 
-	if (buffers_len == 0) {
+	if (buffers_len + textures_len == 0) {
 		goto no_bufs;
 	}
 
-	VkImageMemoryBarrier *const barriers = calloc(buffers_len, sizeof *barriers);
+	VkImageMemoryBarrier *const barriers = calloc(buffers_len + textures_len, sizeof *barriers);
 	assert(barriers != NULL);
+
+	for (size_t i = 0; i < textures_len; i++) {
+		barriers[buffers_len + i] = (VkImageMemoryBarrier){
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcQueueFamilyIndex = renderer->dev->queue_family,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+			.image = textures[i]->image,
+			.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.dstAccessMask = 0,
+			.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.subresourceRange.layerCount = 1,
+			.subresourceRange.levelCount = 1,
+		};
+	}
 
 	for (size_t i = 0; i < buffers_len; i++) {
 		barriers[i] = (VkImageMemoryBarrier){
@@ -3082,7 +3148,7 @@ bool wlr_vk_renderer_end_external(struct wlr_renderer *wlr_renderer,
 
 	vkCmdPipelineBarrier(cb->vk, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 	                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0,
-	                     NULL, buffers_len, barriers);
+	                     NULL, buffers_len + textures_len, barriers);
 	free(barriers);
 
 no_bufs:
@@ -3174,6 +3240,9 @@ no_bufs:
 				DMA_BUF_SYNC_WRITE, sync_file_fd) && ok;
 		}
 	}
+
+	// TODO Attach a DMA_BUF_SYNC_READ fence to DMA-BUF textures too, so clients don't render to them while we're still sampling them (untestable on FreeBSD for now, which lacks sync_file interop).
+
 	close(sync_file_fd);
 
 out:
@@ -3186,5 +3255,6 @@ out:
 		wlr_buffer_unlock(buffer->wlr_buffer);
 	}
 	renderer->external_buffers.size = 0;
+	renderer->external_textures.size = 0;
 	return ok;
 }
